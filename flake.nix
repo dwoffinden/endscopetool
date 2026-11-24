@@ -24,8 +24,8 @@
     let
       forEachSystem = nixpkgs.lib.genAttrs nixpkgs.lib.systems.flakeExposed;
       pkgsFor = system: nixpkgs.legacyPackages.${system};
-      deps = ps: [
-        (ps.opencv4.override { enableGtk3 = true; })
+      deps = pkgs: ps: [
+        (if pkgs.stdenv.isLinux then ps.opencv4.override { enableGtk3 = true; } else ps.opencv4)
         ps.numpy
         ps.pillow
         ps.trio
@@ -55,8 +55,10 @@
               python.pkgs.pytestCheckHook
               python.pkgs.pytest-trio
             ];
-            dependencies = deps python.pkgs;
-            buildInputs = [ pkgs.gtk3 ];
+            dependencies = deps pkgs python.pkgs;
+            # nixpkgs packages opencv4 under the "opencv" dist name, while PyPI uses "opencv-python".
+            pythonRemoveDeps = [ "opencv-python" ];
+            buildInputs = pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.gtk3 ];
           };
         }
       );
@@ -75,7 +77,7 @@
           python = pkgs.python313;
           python-with-mypy = python.withPackages (
             ps:
-            (deps ps)
+            (deps pkgs ps)
             ++ (testDeps ps)
             ++ [
               ps.mypy
@@ -143,10 +145,9 @@
           default = pkgs.mkShell {
             inherit (pre-commit-check) shellHook;
             buildInputs = pre-commit-check.enabledPackages;
-            packages = [
-              pkgs.gtk3
+            packages = (pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.gtk3 ]) ++ [
               flint.packages.${system}.default
-              (python.withPackages (ps: (deps ps) ++ (testDeps ps)))
+              (python.withPackages (ps: (deps pkgs ps) ++ (testDeps ps)))
             ];
           };
         }
