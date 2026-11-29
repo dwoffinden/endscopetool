@@ -43,9 +43,9 @@ VIDEO_TIMEOUT = 5.0
 META_TIMEOUT = 0.4
 META_ATTEMPTS = 3
 
-# Default completeness ratio when partial-frame decoding is enabled without a
-# specific value (via bare --min-completeness or the 'p' key).
-DEFAULT_PARTIAL_COMPLETENESS = 0.75
+# Default minimum contiguous-prefix ratio for rendering incomplete frames
+# (0.85 covers 6/7, 7/8, 8/9, 9/10, etc.; 1.0 disables partial frames).
+DEFAULT_MIN_COMPLETENESS = 0.85
 
 # When libjpeg decodes a truncated JPEG (LOAD_TRUNCATED_IMAGES = True),
 # undecoded MCU rows are filled with neutral grey (128, 128, 128). The single
@@ -720,7 +720,7 @@ async def video_loop(
     brightness_tx: trio.MemorySendChannel[int],
     headless: bool = False,
     duration: float | None = None,
-    min_completeness: float = 1.0,
+    min_completeness: float = DEFAULT_MIN_COMPLETENESS,
     mirror: bool = False,
 ) -> int:
     brightness = 100
@@ -729,7 +729,7 @@ async def video_loop(
     frames_shown = 0
     deadline = math.inf if duration is None else (trio.current_time() + duration)
     partial_threshold = (
-        min_completeness if min_completeness < 1.0 else DEFAULT_PARTIAL_COMPLETENESS
+        min_completeness if min_completeness < 1.0 else DEFAULT_MIN_COMPLETENESS
     )
 
     try:
@@ -1033,7 +1033,7 @@ async def run_app(
     buffer_size: int,
     headless: bool = False,
     duration: float | None = None,
-    min_completeness: float = 1.0,
+    min_completeness: float = DEFAULT_MIN_COMPLETENESS,
     mirror: bool = False,
 ) -> int:
     state = DeviceState()
@@ -1086,13 +1086,11 @@ async def main() -> None:
     parser.add_argument(
         "--min-completeness",
         type=float,
-        nargs="?",
-        const=DEFAULT_PARTIAL_COMPLETENESS,
-        default=1.0,
+        default=DEFAULT_MIN_COMPLETENESS,
         metavar="RATIO",
         help=(
             "Render incomplete frames with a contiguous prefix of at least RATIO "
-            f"(0-1; {DEFAULT_PARTIAL_COMPLETENESS} if omitted, 1.0 to disable)"
+            f"(0-1; default {DEFAULT_MIN_COMPLETENESS}, 1.0 to disable)"
         ),
     )
     parser.add_argument(
