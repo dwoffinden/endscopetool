@@ -8,19 +8,21 @@
 # Contributions by https://github.com/Aghei2 and https://gist.github.com/jamaggs.
 # See README.md for usage and keyboard shortcuts.
 
-import cv2
+import argparse
 import logging
 import math
 import sys
-import numpy as np
-import trio
-import argparse
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
-from PIL import Image, ImageFile
 from io import BytesIO
+from typing import Literal
 from urllib.parse import parse_qs
+
+import cv2
+import numpy as np
+import trio
+from PIL import Image, ImageFile
+
 from transports import AsyncDatagramTransport, UdpDatagramTransport
 
 cv2.setNumThreads(1)
@@ -147,13 +149,13 @@ class EndscopeConnection:
     async def start_video(self) -> None:
         # Sent three times in the captured traffic. Once usually works, but
         # repeating it covers a lost datagram.
-        data = "\x20\x36\x00\x02".encode()
+        data = b"\x20\x36\x00\x02"
         for _ in range(3):
             await self.vid.send(data)
             await trio.sleep(0.05)
 
     async def stop_video(self) -> None:
-        data = "\x20\x37".encode()
+        data = b"\x20\x37"
         await self.vid.send(data)
 
     async def recv_video(self) -> bytes:
@@ -394,8 +396,7 @@ class FrameAssembler:
             log.log(TRACE, "ignoring late part %d for finalized frame %d", part, frame)
             return None
 
-        if frame > self.latest_frame:
-            self.latest_frame = frame
+        self.latest_frame = max(self.latest_frame, frame)
 
         if frame not in self.frames:
             self.frames[frame] = {}
@@ -839,8 +840,7 @@ async def video_loop(
                                 now.strftime("snapshot_%Y%m%d_%H%M%S_")
                                 + f"{now.microsecond // 10000:02d}.jpg"
                             )
-                            with open(filename, "wb") as fd:
-                                ret = fd.write(snap_bytes)
+                            ret = await trio.Path(filename).write_bytes(snap_bytes)
                             log.info("Wrote %d bytes to %s", ret, filename)
                     elif key == ord("+"):
                         if brightness < 100:
