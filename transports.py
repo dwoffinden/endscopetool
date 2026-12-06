@@ -1,5 +1,6 @@
-import trio
 from typing import Protocol, runtime_checkable
+
+import trio
 
 
 @runtime_checkable

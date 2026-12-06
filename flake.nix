@@ -2,7 +2,7 @@
   description = "A flake for endscopetool";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     git-hooks = {
       url = "github:cachix/git-hooks.nix";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -25,7 +25,9 @@
       forEachSystem = nixpkgs.lib.genAttrs nixpkgs.lib.systems.flakeExposed;
       pkgsFor = system: nixpkgs.legacyPackages.${system};
       deps = pkgs: ps: [
-        (if pkgs.stdenv.isLinux then ps.opencv4.override { enableGtk3 = true; } else ps.opencv4)
+        (
+          if pkgs.stdenv.hostPlatform.isLinux then ps.opencv4.override { enableGtk3 = true; } else ps.opencv4
+        )
         ps.numpy
         ps.pillow
         ps.trio
@@ -58,7 +60,7 @@
             dependencies = deps pkgs python.pkgs;
             # nixpkgs packages opencv4 under the "opencv" dist name, while PyPI uses "opencv-python".
             pythonRemoveDeps = [ "opencv-python" ];
-            buildInputs = pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.gtk3 ];
+            buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.gtk3 ];
           };
         }
       );
@@ -145,7 +147,7 @@
           default = pkgs.mkShell {
             inherit (pre-commit-check) shellHook;
             buildInputs = pre-commit-check.enabledPackages;
-            packages = (pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.gtk3 ]) ++ [
+            packages = (pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.gtk3 ]) ++ [
               flint.packages.${system}.default
               (python.withPackages (ps: (deps pkgs ps) ++ (testDeps ps)))
             ];

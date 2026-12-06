@@ -8,19 +8,21 @@
 # Contributions by https://github.com/Aghei2 and https://gist.github.com/jamaggs.
 # See README.md for usage and keyboard shortcuts.
 
-import cv2
+import argparse
 import logging
 import math
 import sys
-import numpy as np
-import trio
-import argparse
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
-from PIL import Image, ImageFile
 from io import BytesIO
+from typing import Literal
 from urllib.parse import parse_qs
+
+import cv2
+import numpy as np
+import trio
+from PIL import Image, ImageFile
+
 from transports import AsyncDatagramTransport, UdpDatagramTransport
 
 cv2.setNumThreads(1)
@@ -43,9 +45,9 @@ VIDEO_TIMEOUT = 5.0
 META_TIMEOUT = 0.4
 META_ATTEMPTS = 3
 
-# Default completeness ratio when partial-frame decoding is enabled without a
-# specific value (via bare --min-completeness or the 'p' key).
-DEFAULT_PARTIAL_COMPLETENESS = 0.75
+# Default minimum contiguous-prefix ratio for rendering incomplete frames
+# (0.85 covers 6/7, 7/8, 8/9, 9/10, etc.; 1.0 disables partial frames).
+DEFAULT_MIN_COMPLETENESS = 0.85
 
 # When libjpeg decodes a truncated JPEG (LOAD_TRUNCATED_IMAGES = True),
 # undecoded MCU rows are filled with neutral grey (128, 128, 128). The single
@@ -147,13 +149,13 @@ class EndscopeConnection:
     async def start_video(self) -> None:
         # Sent three times in the captured traffic. Once usually works, but
         # repeating it covers a lost datagram.
-        data = "\x20\x36\x00\x02".encode()
+        data = b"\x20\x36\x00\x02"
         for _ in range(3):
             await self.vid.send(data)
             await trio.sleep(0.05)
 
     async def stop_video(self) -> None:
-        data = "\x20\x37".encode()
+        data = b"\x20\x37"
         await self.vid.send(data)
 
     async def recv_video(self) -> bytes:
@@ -394,8 +396,7 @@ class FrameAssembler:
             log.log(TRACE, "ignoring late part %d for finalized frame %d", part, frame)
             return None
 
-        if frame > self.latest_frame:
-            self.latest_frame = frame
+        self.latest_frame = max(self.latest_frame, frame)
 
         if frame not in self.frames:
             self.frames[frame] = {}
@@ -720,7 +721,7 @@ async def video_loop(
     brightness_tx: trio.MemorySendChannel[int],
     headless: bool = False,
     duration: float | None = None,
-    min_completeness: float = 1.0,
+    min_completeness: float = DEFAULT_MIN_COMPLETENESS,
     mirror: bool = False,
 ) -> int:
     brightness = 100
@@ -729,7 +730,7 @@ async def video_loop(
     frames_shown = 0
     deadline = math.inf if duration is None else (trio.current_time() + duration)
     partial_threshold = (
-        min_completeness if min_completeness < 1.0 else DEFAULT_PARTIAL_COMPLETENESS
+        min_completeness if min_completeness < 1.0 else DEFAULT_MIN_COMPLETENESS
     )
 
     try:
@@ -839,8 +840,7 @@ async def video_loop(
                                 now.strftime("snapshot_%Y%m%d_%H%M%S_")
                                 + f"{now.microsecond // 10000:02d}.jpg"
                             )
-                            with open(filename, "wb") as fd:
-                                ret = fd.write(snap_bytes)
+                            ret = await trio.Path(filename).write_bytes(snap_bytes)
                             log.info("Wrote %d bytes to %s", ret, filename)
                     elif key == ord("+"):
                         if brightness < 100:
@@ -1033,7 +1033,7 @@ async def run_app(
     buffer_size: int,
     headless: bool = False,
     duration: float | None = None,
-    min_completeness: float = 1.0,
+    min_completeness: float = DEFAULT_MIN_COMPLETENESS,
     mirror: bool = False,
 ) -> int:
     state = DeviceState()
@@ -1086,13 +1086,11 @@ async def main() -> None:
     parser.add_argument(
         "--min-completeness",
         type=float,
-        nargs="?",
-        const=DEFAULT_PARTIAL_COMPLETENESS,
-        default=1.0,
+        default=DEFAULT_MIN_COMPLETENESS,
         metavar="RATIO",
         help=(
             "Render incomplete frames with a contiguous prefix of at least RATIO "
-            f"(0-1; {DEFAULT_PARTIAL_COMPLETENESS} if omitted, 1.0 to disable)"
+            f"(0-1; default {DEFAULT_MIN_COMPLETENESS}, 1.0 to disable)"
         ),
     )
     parser.add_argument(

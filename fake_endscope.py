@@ -1,12 +1,14 @@
 import logging
 import math
 import random
-import trio
-import cv2
-import numpy as np
-from PIL import Image
 from io import BytesIO
 from urllib.parse import parse_qs
+
+import cv2
+import numpy as np
+import trio
+from PIL import Image
+
 from transports import MemoryDatagramTransport
 
 log = logging.getLogger("endscope.fake")
@@ -57,10 +59,10 @@ class FakeEndscope:
         elif cmd_str.startswith("type=1002"):  # system info
             # modelled on a real reply
             reply = (
-                "type=2002&protocol=2&w=640&h=480&fps=20&ratio=4:3&angle=270"
-                "&hardware=fake&company=fake&id=0&firmware=fake"
-                "&ssid=softish-fake&dn=fake&bl=30\x0a"
-            ).encode()
+                b"type=2002&protocol=2&w=640&h=480&fps=20&ratio=4:3&angle=270"
+                b"&hardware=fake&company=fake&id=0&firmware=fake"
+                b"&ssid=softish-fake&dn=fake&bl=30\x0a"
+            )
             if reply_channel:
                 await reply_channel.send(reply)
         elif cmd_str.startswith("type=1003"):  # brightness
