@@ -12,10 +12,13 @@ from endscopetool import (
     META_TIMEOUT,
     EndscopeConnection,
     FrameAssembler,
+    StreamSnapshot,
+    StreamStats,
     absolute_frame_from_raw,
     decode_jpeg,
     describe_system_info,
     draw_battery,
+    draw_debug_hud,
     format_battery,
     keep_awake,
     parse_battery,
@@ -376,3 +379,46 @@ def test_keep_awake_handles_disabled_and_missing_binary(
     monkeypatch.setattr(subprocess, "Popen", fail_popen)
     with keep_awake(enabled=True):
         pass
+
+
+def test_stream_stats_tracks_fps_loss_partial_and_skipped() -> None:
+    stats = StreamStats(window=2.0)
+    asm = FrameAssembler(min_completeness=0.75, stats=stats)
+
+    # Frame 0: complete (4/4 parts) at t=0.0
+    for p in range(4):
+        asm.push(make_packet(0, p, 4, b"x"), now=0.0)
+    # Frame 1: completely lost (0/4 parts)
+    # Frame 2: partial (3/4 parts) flushed when frame 3 arrives at t=0.5
+    for p in range(3):
+        asm.push(make_packet(2, p, 4, b"x"), now=0.45)
+    asm.push(make_packet(3, 0, 4, b"x"), now=0.5)
+    # Frame 3: complete (4/4 parts) at t=0.5
+    for p in range(1, 4):
+        asm.push(make_packet(3, p, 4, b"x"), now=0.5)
+
+    snap = stats.snapshot(now=1.0)
+    # 3 shown frames (0, 2, 3) over elapsed 1.0s -> 3.0 fps; 1 partial (2), 1 dropped (1).
+    assert snap.fps == pytest.approx(3.0)
+    assert snap.partial_frames == 1
+    assert snap.dropped_frames == 1
+    # Received 4 + 0 + 3 + 4 = 11 out of 16 expected parts -> 5/16 loss.
+    assert snap.packet_loss == pytest.approx(5 / 16)
+
+
+def test_draw_debug_hud_renders_signal_dot() -> None:
+    canvas = np.zeros((480, 480, 3), dtype=np.uint8)
+    snap = StreamSnapshot(
+        fps=18.5, packet_loss=0.25, partial_frames=1, dropped_frames=2
+    )
+    draw_debug_hud(
+        canvas,
+        snap,
+        rotation=90,
+        rotation_lock=True,
+        mirror=True,
+        min_completeness=0.85,
+        rssi_dbm=-65,
+    )
+    # High packet loss (>= 20%) draws a red indicator dot (60, 60, 255) BGR.
+    assert np.any(np.all(canvas == (60, 60, 255), axis=2))
