@@ -9,9 +9,14 @@
 # See README.md for usage and keyboard shortcuts.
 
 import argparse
+import ctypes
 import logging
 import math
+import os
+import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from io import BytesIO
@@ -1028,6 +1033,82 @@ async def video_loop(
             cv2.destroyAllWindows()
 
 
+@contextmanager
+def keep_awake(enabled: bool = True) -> Iterator[None]:
+    """Best-effort idle/sleep inhibitor while viewing the camera stream.
+
+    Uses systemd-inhibit on Linux (respected by hypridle and logind),
+    caffeinate on macOS, and SetThreadExecutionState on Windows. Silently
+    continues if the platform mechanism is unavailable.
+    """
+    if not enabled:
+        yield
+        return
+
+    proc: subprocess.Popen[bytes] | None = None
+    win_kernel32 = None
+
+    if sys.platform.startswith("linux"):
+        try:
+            proc = subprocess.Popen(
+                [
+                    "systemd-inhibit",
+                    "--what=idle:sleep",
+                    "--who=endscope",
+                    "--why=Viewing camera stream",
+                    "cat",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            log.debug("acquired idle inhibitor via systemd-inhibit")
+        except OSError as e:
+            log.debug("could not acquire idle inhibitor: %s", e)
+    elif sys.platform == "darwin":
+        try:
+            proc = subprocess.Popen(
+                ["caffeinate", "-di", "-w", str(os.getpid())],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            log.debug("acquired idle inhibitor via caffeinate")
+        except OSError as e:
+            log.debug("could not acquire idle inhibitor: %s", e)
+    elif sys.platform == "win32":
+        windll = getattr(ctypes, "windll", None)
+        if windll is not None:
+            try:
+                # ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+                windll.kernel32.SetThreadExecutionState(0x80000003)
+                win_kernel32 = windll.kernel32
+                log.debug("acquired idle inhibitor via SetThreadExecutionState")
+            except OSError as e:
+                log.debug("could not acquire idle inhibitor: %s", e)
+
+    try:
+        yield
+    finally:
+        if proc is not None:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            else:
+                proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        if win_kernel32 is not None:
+            try:
+                win_kernel32.SetThreadExecutionState(0x80000000)  # ES_CONTINUOUS
+            except OSError:
+                pass
+
+
 async def run_app(
     conn: EndscopeConnection,
     buffer_size: int,
@@ -1039,27 +1120,28 @@ async def run_app(
     state = DeviceState()
     brightness_tx, brightness_rx = trio.open_memory_channel[int](math.inf)
     frames_shown = 0
-    try:
-        await conn.start_video()
-        await initial_queries(conn, state)
+    with keep_awake(not headless):
+        try:
+            await conn.start_video()
+            await initial_queries(conn, state)
 
-        async with trio.open_nursery() as nursery:
-            nursery.start_soon(meta_task, conn, state, brightness_rx)
-            frames_shown = await video_loop(
-                conn,
-                state,
-                brightness_tx,
-                headless=headless,
-                duration=duration,
-                min_completeness=min_completeness,
-                mirror=mirror,
-            )
-            # Cancel meta_task before closing the connection under it.
-            nursery.cancel_scope.cancel()
-    finally:
-        # stop stream and close
-        await conn.stop_video()
-        await conn.aclose()
+            async with trio.open_nursery() as nursery:
+                nursery.start_soon(meta_task, conn, state, brightness_rx)
+                frames_shown = await video_loop(
+                    conn,
+                    state,
+                    brightness_tx,
+                    headless=headless,
+                    duration=duration,
+                    min_completeness=min_completeness,
+                    mirror=mirror,
+                )
+                # Cancel meta_task before closing the connection under it.
+                nursery.cancel_scope.cancel()
+        finally:
+            # stop stream and close
+            await conn.stop_video()
+            await conn.aclose()
     return frames_shown
 
 

@@ -17,6 +17,7 @@ from endscopetool import (
     describe_system_info,
     draw_battery,
     format_battery,
+    keep_awake,
     parse_battery,
     parse_reply,
     render_image,
@@ -359,3 +360,19 @@ async def test_fake_battery_drains_then_charges(
     assert charging == "charging"
 
     nursery.cancel_scope.cancel()
+
+
+def test_keep_awake_handles_disabled_and_missing_binary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    with keep_awake(enabled=False):
+        pass
+
+    def fail_popen(*args, **kwargs):
+        raise FileNotFoundError("no inhibitor")
+
+    monkeypatch.setattr(subprocess, "Popen", fail_popen)
+    with keep_awake(enabled=True):
+        pass
