@@ -9,9 +9,15 @@
 # See README.md for usage and keyboard shortcuts.
 
 import argparse
+import ctypes
 import logging
 import math
+import os
+import subprocess
 import sys
+from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from io import BytesIO
@@ -290,6 +296,170 @@ def absolute_frame_from_raw(raw_frame: int, latest_abs_frame: int) -> int:
     return abs_frame
 
 
+@dataclass(frozen=True)
+class StreamSnapshot:
+    fps: float
+    packet_loss: float
+    partial_frames: int
+    dropped_frames: int
+
+
+class StreamStats:
+    """Rolling-window stream quality metrics (FPS, packet loss, partial/dropped)."""
+
+    def __init__(self, window: float = 2.0) -> None:
+        self.window = window
+        self.started_at: float | None = None
+        self.events: deque[
+            tuple[float, int, int, Literal["complete", "partial", "dropped"]]
+        ] = deque()
+
+    def record(
+        self,
+        now: float,
+        received_parts: int,
+        expected_parts: int,
+        status: Literal["complete", "partial", "dropped"],
+    ) -> None:
+        if self.started_at is None:
+            self.started_at = now
+        self.events.append((now, received_parts, expected_parts, status))
+        self._prune(now)
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self.window
+        while self.events and self.events[0][0] < cutoff:
+            self.events.popleft()
+
+    def snapshot(self, now: float) -> StreamSnapshot:
+        self._prune(now)
+        if not self.events or self.started_at is None:
+            return StreamSnapshot(
+                fps=0.0, packet_loss=0.0, partial_frames=0, dropped_frames=0
+            )
+        elapsed = min(self.window, max(0.25, now - self.started_at))
+        shown = 0
+        partial = 0
+        dropped = 0
+        recv_total = 0
+        exp_total = 0
+        for _, recv, exp, status in self.events:
+            recv_total += recv
+            exp_total += exp
+            if status == "dropped":
+                dropped += 1
+            else:
+                shown += 1
+                if status == "partial":
+                    partial += 1
+        loss = max(0.0, 1.0 - recv_total / exp_total) if exp_total > 0 else 0.0
+        return StreamSnapshot(
+            fps=shown / elapsed,
+            packet_loss=loss,
+            partial_frames=partial,
+            dropped_frames=dropped,
+        )
+
+
+def read_wifi_rssi_dbm() -> int | None:
+    """Read the active Wi-Fi RSSI in dBm from /proc/net/wireless on Linux."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        with open("/proc/net/wireless") as f:
+            lines = f.readlines()[2:]
+    except OSError:
+        return None
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 4:
+            try:
+                return int(float(parts[3]))
+            except ValueError:
+                continue
+    return None
+
+
+def draw_debug_hud(
+    img: cv2.typing.MatLike,
+    snap: StreamSnapshot,
+    *,
+    rotation: int,
+    rotation_lock: bool,
+    mirror: bool,
+    min_completeness: float,
+    rssi_dbm: int | None = None,
+) -> None:
+    """Draw a compact semi-transparent debug HUD in the bottom-left corner."""
+    img_h, img_w = img.shape[:2]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = 0.45 if img_w < 600 else 0.52
+    thickness = 1
+    pad = 8
+    line_gap = 6
+    dot_r = 5
+
+    line1 = f"{snap.fps:4.1f} fps  loss {snap.packet_loss:4.1%}"
+    if rssi_dbm is not None:
+        line1 += f"  {rssi_dbm} dBm"
+
+    rot_label = f"lock {rotation}" if rotation_lock else f"rot {rotation}"
+    parts2 = [f"part {snap.partial_frames}", f"drop {snap.dropped_frames}", rot_label]
+    if mirror:
+        parts2.append("mirror")
+    if min_completeness < 1.0:
+        parts2.append(f">={min_completeness:.0%}")
+    line2 = "  ".join(parts2)
+
+    (w1, h1), b1 = cv2.getTextSize(line1, font, scale, thickness)
+    (w2, h2), b2 = cv2.getTextSize(line2, font, scale, thickness)
+    dot_space = dot_r * 2 + 8
+    box_w = min(img_w - 16, max(dot_space + w1, w2) + pad * 2)
+    box_h = h1 + b1 + line_gap + h2 + b2 + pad * 2
+
+    x0 = 8
+    y0 = max(8, img_h - box_h - 8)
+    x1 = min(img_w, x0 + box_w)
+    y1 = min(img_h, y0 + box_h)
+
+    roi = img[y0:y1, x0:x1]
+    overlay = np.zeros_like(roi)
+    cv2.addWeighted(overlay, 0.65, roi, 0.35, 0, dst=roi)
+
+    if snap.packet_loss < 0.05:
+        dot_color = (60, 220, 60)
+    elif snap.packet_loss < 0.20:
+        dot_color = (0, 220, 255)
+    else:
+        dot_color = (60, 60, 255)
+
+    y_line1 = y0 + pad + h1
+    cv2.circle(
+        img, (x0 + pad + dot_r, y_line1 - h1 // 2), dot_r, dot_color, -1, cv2.LINE_AA
+    )
+    cv2.putText(
+        img,
+        line1,
+        (x0 + pad + dot_space, y_line1),
+        font,
+        scale,
+        (240, 240, 240),
+        thickness,
+        cv2.LINE_AA,
+    )
+    y_line2 = y_line1 + b1 + line_gap + h2
+    cv2.putText(
+        img,
+        line2,
+        (x0 + pad, y_line2),
+        font,
+        scale,
+        (185, 185, 185),
+        thickness,
+        cv2.LINE_AA,
+    )
+
+
 @dataclass
 class AssembledFrame:
     frame: int
@@ -313,8 +483,11 @@ class FrameAssembler:
     emitted as a partial frame instead of being dropped.
     """
 
-    def __init__(self, min_completeness: float = 1.0) -> None:
+    def __init__(
+        self, min_completeness: float = 1.0, stats: StreamStats | None = None
+    ) -> None:
         self.min_completeness = min_completeness
+        self.stats = stats
         self.latest_frame = 0
         self.last_finalized_frame = -1
         self.last_num_parts: int | None = None
@@ -328,6 +501,36 @@ class FrameAssembler:
         self.expected_parts.pop(frame, None)
         self.frame_rotation.pop(frame, None)
         self.frame_start.pop(frame, None)
+
+    def _record_dropped(self, frame: int, now: float) -> None:
+        if self.stats is None:
+            return
+        parts = self.frames[frame]
+        known = self.expected_parts.get(frame)
+        if known is not None:
+            expected = known
+        elif self.last_num_parts is not None:
+            expected = max(self.last_num_parts, max(parts) + 2)
+        else:
+            expected = max(parts) + 2
+        self.stats.record(now, len(parts), expected, "dropped")
+
+    def _record_skipped_before(self, target_frame: int, now: float) -> None:
+        if (
+            self.stats is None
+            or self.last_finalized_frame < 0
+            or self.last_num_parts is None
+        ):
+            return
+        gap = target_frame - self.last_finalized_frame - 1
+        if gap <= 0:
+            return
+        for f in range(
+            self.last_finalized_frame + 1,
+            self.last_finalized_frame + 1 + min(gap, 20),
+        ):
+            if f not in self.frames:
+                self.stats.record(now, 0, self.last_num_parts, "dropped")
 
     def _log_dropped(self, frame: int) -> None:
         expected = self.expected_parts.get(frame)
@@ -422,9 +625,13 @@ class FrameAssembler:
                     expected_parts=num_parts,
                     expected_known=True,
                 )
+                self._record_skipped_before(frame, now)
                 for f in sorted(k for k in self.frames if k < frame):
+                    self._record_dropped(f, now)
                     self._log_dropped(f)
                     self._discard(f)
+                if self.stats is not None:
+                    self.stats.record(now, num_parts, num_parts, "complete")
                 self._discard(frame)
                 self.last_finalized_frame = frame
                 return assembled
@@ -440,9 +647,15 @@ class FrameAssembler:
                 if chosen is not None:
                     break
 
+        self._record_skipped_before(frame, now)
         for f in older:
             if chosen is None or f != chosen.frame:
+                self._record_dropped(f, now)
                 self._log_dropped(f)
+            elif self.stats is not None:
+                self.stats.record(
+                    now, len(self.frames[f]), chosen.expected_parts, "partial"
+                )
             self._discard(f)
 
         self.last_finalized_frame = max(self.last_finalized_frame, frame - 1)
@@ -760,8 +973,11 @@ async def video_loop(
         prev_image_cv: cv2.typing.MatLike | None = None
         last_complete_buf = b""
         last_frame_partial = False
-        assembler = FrameAssembler(min_completeness=min_completeness)
+        stats = StreamStats()
+        assembler = FrameAssembler(min_completeness=min_completeness, stats=stats)
         last_shown_time: float | None = None
+        rssi_dbm: int | None = None
+        next_rssi_poll = 0.0
 
         frame_shown = False
         next_ui_poll = trio.current_time()
@@ -937,6 +1153,21 @@ async def video_loop(
                             battery=battery,
                             thickness=square_size // 200,
                         )
+
+                    if log.isEnabledFor(logging.DEBUG):
+                        now_hud = trio.current_time()
+                        if now_hud >= next_rssi_poll:
+                            rssi_dbm = read_wifi_rssi_dbm()
+                            next_rssi_poll = now_hud + 1.0
+                        draw_debug_hud(
+                            image_to_show,
+                            stats.snapshot(now_hud),
+                            rotation=rotation,
+                            rotation_lock=rotation_lock,
+                            mirror=mirror,
+                            min_completeness=assembler.min_completeness,
+                            rssi_dbm=rssi_dbm,
+                        )
                     # Fit image_to_show into the current window size, preserving aspect ratio.
                     # On macOS (WINDOW_GUI_NORMAL), the backend already preserves aspect ratio
                     # on window resize, and getWindowImageRect always returns the native image
@@ -1028,6 +1259,82 @@ async def video_loop(
             cv2.destroyAllWindows()
 
 
+@contextmanager
+def keep_awake(enabled: bool = True) -> Iterator[None]:
+    """Best-effort idle/sleep inhibitor while viewing the camera stream.
+
+    Uses systemd-inhibit on Linux (respected by hypridle and logind),
+    caffeinate on macOS, and SetThreadExecutionState on Windows. Silently
+    continues if the platform mechanism is unavailable.
+    """
+    if not enabled:
+        yield
+        return
+
+    proc: subprocess.Popen[bytes] | None = None
+    win_kernel32 = None
+
+    if sys.platform.startswith("linux"):
+        try:
+            proc = subprocess.Popen(
+                [
+                    "systemd-inhibit",
+                    "--what=idle:sleep",
+                    "--who=endscope",
+                    "--why=Viewing camera stream",
+                    "cat",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            log.debug("acquired idle inhibitor via systemd-inhibit")
+        except OSError as e:
+            log.debug("could not acquire idle inhibitor: %s", e)
+    elif sys.platform == "darwin":
+        try:
+            proc = subprocess.Popen(
+                ["caffeinate", "-di", "-w", str(os.getpid())],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            log.debug("acquired idle inhibitor via caffeinate")
+        except OSError as e:
+            log.debug("could not acquire idle inhibitor: %s", e)
+    elif sys.platform == "win32":
+        windll = getattr(ctypes, "windll", None)
+        if windll is not None:
+            try:
+                # ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+                windll.kernel32.SetThreadExecutionState(0x80000003)
+                win_kernel32 = windll.kernel32
+                log.debug("acquired idle inhibitor via SetThreadExecutionState")
+            except OSError as e:
+                log.debug("could not acquire idle inhibitor: %s", e)
+
+    try:
+        yield
+    finally:
+        if proc is not None:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            else:
+                proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        if win_kernel32 is not None:
+            try:
+                win_kernel32.SetThreadExecutionState(0x80000000)  # ES_CONTINUOUS
+            except OSError:
+                pass
+
+
 async def run_app(
     conn: EndscopeConnection,
     buffer_size: int,
@@ -1039,27 +1346,28 @@ async def run_app(
     state = DeviceState()
     brightness_tx, brightness_rx = trio.open_memory_channel[int](math.inf)
     frames_shown = 0
-    try:
-        await conn.start_video()
-        await initial_queries(conn, state)
+    with keep_awake(not headless):
+        try:
+            await conn.start_video()
+            await initial_queries(conn, state)
 
-        async with trio.open_nursery() as nursery:
-            nursery.start_soon(meta_task, conn, state, brightness_rx)
-            frames_shown = await video_loop(
-                conn,
-                state,
-                brightness_tx,
-                headless=headless,
-                duration=duration,
-                min_completeness=min_completeness,
-                mirror=mirror,
-            )
-            # Cancel meta_task before closing the connection under it.
-            nursery.cancel_scope.cancel()
-    finally:
-        # stop stream and close
-        await conn.stop_video()
-        await conn.aclose()
+            async with trio.open_nursery() as nursery:
+                nursery.start_soon(meta_task, conn, state, brightness_rx)
+                frames_shown = await video_loop(
+                    conn,
+                    state,
+                    brightness_tx,
+                    headless=headless,
+                    duration=duration,
+                    min_completeness=min_completeness,
+                    mirror=mirror,
+                )
+                # Cancel meta_task before closing the connection under it.
+                nursery.cancel_scope.cancel()
+        finally:
+            # stop stream and close
+            await conn.stop_video()
+            await conn.aclose()
     return frames_shown
 
 

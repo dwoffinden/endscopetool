@@ -32,7 +32,7 @@ Click either window (or press `h`) to toggle the on-screen help overlay.
 
 ## Command-line options
 
-- `--debug`: log timeouts, retries, dropped incomplete frames, and frame stalls.
+- `--debug`: log timeouts, retries, dropped incomplete frames, and frame stalls, and show an on-screen debug HUD (FPS, packet loss, signal strength, partial/dropped counts).
 - `--trace`: log every UDP packet header and per-frame timing.
 - `--mirror`: start with horizontal mirroring enabled.
 - `--min-completeness RATIO`: render incomplete frames whose contiguous prefix from part 0 is at least `RATIO` of the frame (`0`–`1`; default `0.85`, `1.0` to disable), compositing the decoded top rows over the previous frame.
